@@ -86,6 +86,21 @@ def _formula_safe(value):
     return value
 
 
+# Characters XML 1.0 forbids. openpyxl rejects the C0 controls on cell assignment
+# (IllegalCharacterError) but NOT the noncharacters U+FFFE/U+FFFF or lone
+# surrogates — and skips the check entirely for comments — so those reach the sheet
+# XML and the workbook no longer parses (the web /print path re-reads it with
+# openpyxl and failed with "not well-formed (invalid token)").
+_XML_ILLEGAL = re.compile("[\x00-\x08\x0b\x0c\x0e-\x1f\ud800-\udfff￾￿]")
+
+
+def _xml_safe(value):
+    """Strip characters an .xlsx can't hold from a string; other types pass through."""
+    if isinstance(value, str):
+        return _XML_ILLEGAL.sub("", value)
+    return value
+
+
 def _same(a: str, b: str) -> bool:
     """Case-insensitive, whitespace-insensitive equality (for banner cross-checks)."""
     return _norm(str(a)).casefold() == _norm(str(b)).casefold()
@@ -722,6 +737,11 @@ def _pdfium_page_view(page) -> PageView:
             text = tp.get_text_range(i, 1)
             if text == "":
                 continue
+            # PDFium reports a hyphen that breaks a word across lines ("Mem-" /
+            # "ber") as U+FFFE rather than "-". pdfplumber returns the "-", so map
+            # it back: keeps the engines in agreement, and U+FFFE is illegal in XML.
+            if text == "￾":
+                text = "-"
             # loose=True -> font metric box, PDF points, bottom-left origin;
             # convert to pdfplumber's top-down origin (top/bottom from page top).
             x0, y_bot, x1, y_top = tp.get_charbox(i, loose=True)
@@ -1071,7 +1091,10 @@ def write_xlsx(rows: list[dict], path: Path,
         HIDDEN = HIDDEN | {"check"}
     cols = [c for c in _columns() if c[0] not in HIDDEN]
     ncols = len(cols)
-    skipped = skipped or []
+    # Every cell, divider label and hover comment below is drawn from these dicts,
+    # so clean them once here — see _xml_safe.
+    rows = [{k: _xml_safe(v) for k, v in r.items()} for r in rows]
+    skipped = [{k: _xml_safe(v) for k, v in s.items()} for s in (skipped or [])]
     src_files = sorted({Path(str(r["source_file"])).name
                         for r in rows if r.get("source_file")})
 

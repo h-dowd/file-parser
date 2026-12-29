@@ -82,6 +82,7 @@ mounted secret and read once at startup — no passphrase lives in the app.
 | `PRINTER_URI` | *(unset)* | IPP endpoint; `ipps://` preferred so output is encrypted on the wire. |
 | `REGION_MAP_PATH` | `/etc/region-map/region_stations.md` | Optional region map (mounted secret). |
 | `SOFFICE_TIMEOUT` / `PRINT_TIMEOUT` | `120` / `60` | Render / print timeouts (seconds). |
+| `PRINT_CONNECT_WINDOW` | `60` | How long to keep retrying the connection to a sleeping printer (seconds). |
 
 ## Deployment hardening checklist
 

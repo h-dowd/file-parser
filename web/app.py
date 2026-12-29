@@ -42,6 +42,7 @@ import signal
 import subprocess
 import sys
 import tempfile
+import time
 import unicodedata
 from pathlib import Path
 
@@ -64,6 +65,11 @@ IPP_TEMPLATE = Path(__file__).parent / "ipp" / "print-job.test"
 SOFFICE_BIN = os.environ.get("SOFFICE_BIN", "soffice")
 SOFFICE_TIMEOUT = int(os.environ.get("SOFFICE_TIMEOUT", "120"))
 PRINT_TIMEOUT = int(os.environ.get("PRINT_TIMEOUT", "60"))
+# A sleeping printer can miss the first connection and answer seconds later, so keep
+# trying to connect for this long. Keep it well under the front proxy's response
+# timeout (~100s on Cloudflare), which also has to cover the render.
+PRINT_CONNECT_WINDOW = int(os.environ.get("PRINT_CONNECT_WINDOW", "60"))
+PRINT_RETRY_DELAY = 3
 # Optional Sec 19 region map (see parse_incidents.load_region_map). Not baked into
 # the image or this repo — supplied at deploy time as a mounted Secret file, so
 # the real station/region names never appear in either public repo or the public
@@ -221,6 +227,58 @@ def _incidents_only(src: Path) -> Path:
     return out
 
 
+async def _gone_within(request: Request, seconds: float) -> bool:
+    """Wait `seconds`, returning True early if the client disconnects. Waits on the
+    event itself: request.is_disconnected() never fires behind the http middleware."""
+    try:
+        message = await asyncio.wait_for(request.receive(), seconds)
+    except asyncio.TimeoutError:
+        return False
+    return message["type"] == "http.disconnect"
+
+
+async def _submit_pdf(request: Request, pdf_path: Path, color_mode: str) -> None:
+    """Send the PDF to the printer's IPP endpoint, waiting for it to wake up.
+
+    Only a failure to *connect* is retried: nothing was sent, so a retry can't print
+    twice. After a timeout or a rejection the printer may already hold the job.
+    ipptool exits non-zero unless the Print-Job's STATUS expectation holds."""
+    started = time.monotonic()
+    attempt = 0
+    while True:
+        attempt += 1
+        try:
+            rc, out, err = await asyncio.to_thread(
+                _run,
+                ["ipptool", "-tv", "-d", f"color_mode={color_mode}",
+                 "-f", str(pdf_path), PRINTER_URI, str(IPP_TEMPLATE)],
+                timeout=PRINT_TIMEOUT)
+        except subprocess.TimeoutExpired:
+            log.error("ipptool timed out after %ss", PRINT_TIMEOUT)
+            raise HTTPException(504, "The printer did not respond in time. Check whether "
+                                "it printed before trying again.")
+        waited = time.monotonic() - started
+        if rc == 0:
+            if attempt > 1:
+                log.info("printer answered on attempt %d after %.0fs", attempt, waited)
+            return
+        if "Unable to connect to" not in out + err:
+            log.error("ipptool failed: %s", (err or out).strip())
+            raise HTTPException(502, "The printer rejected the job.")
+        if waited + PRINT_RETRY_DELAY > PRINT_CONNECT_WINDOW:
+            log.error("printer unreachable, gave up after %d attempts in %.0fs: %s",
+                      attempt, waited, (err or out).strip())
+            raise HTTPException(503, "The printer isn't answering. Check that it is on, or "
+                                "turn it off and on again, then press Print again.")
+        if attempt == 1:
+            log.warning("printer unreachable, retrying for up to %ss: %s",
+                        PRINT_CONNECT_WINDOW, (err or out).strip())
+        # Page closed or reloaded: stop, or a second click would print two copies.
+        if await _gone_within(request, PRINT_RETRY_DELAY):
+            log.info("print abandoned: the browser went away while waiting")
+            raise HTTPException(499, "Cancelled.")
+
+
 async def _save_upload(upload: UploadFile, dest: Path) -> int:
     """Stream an upload to `dest`, enforcing the size cap. Returns bytes written."""
     written = 0
@@ -333,7 +391,8 @@ async def print_xlsx(request: Request, file: UploadFile, token: str = Form(""),
             # requests from fighting over one user profile; HOME is the temp dir.
             profile = Path(work) / "lo-profile"
             try:
-                rc, _out, err = _run(
+                rc, _out, err = await asyncio.to_thread(
+                    _run,
                     [SOFFICE_BIN, "--headless", "--norestore",
                      f"-env:UserInstallation=file://{profile}",
                      "--convert-to", "pdf", "--outdir", work, str(xlsx_path)],
@@ -346,19 +405,8 @@ async def print_xlsx(request: Request, file: UploadFile, token: str = Form(""),
                 log.error("soffice failed: %s", (err or "").strip())
                 raise HTTPException(500, "Could not render the workbook for printing.")
 
-            # Submit the PDF straight to the printer's IPP endpoint. ipptool returns
-            # non-zero unless the Print-Job's STATUS expectation (successful-ok) holds.
-            try:
-                prc, pout, perr = _run(
-                    ["ipptool", "-tv", "-d", f"color_mode={color_mode}",
-                     "-f", str(pdf_path), PRINTER_URI, str(IPP_TEMPLATE)],
-                    timeout=PRINT_TIMEOUT)
-            except subprocess.TimeoutExpired:
-                log.error("ipptool timed out after %ss", PRINT_TIMEOUT)
-                raise HTTPException(504, "The printer did not respond in time.")
-            if prc != 0:
-                log.error("ipptool failed: %s", (perr or pout).strip())
-                raise HTTPException(502, "The printer rejected the job.")
+        # Outside the semaphore: waiting for a sleeping printer must not block parses.
+        await _submit_pdf(request, pdf_path, color_mode)
 
         log.info("print user=%s printer=%s color=%s ok", user, PRINTER_URI, color_mode)
         return JSONResponse({"status": "queued", "detail": "Sent to the printer."})

@@ -136,6 +136,9 @@ $("printBtn").addEventListener("click", async () => {
   if (!resultBlob) return;
   $("printBtn").disabled = true;
   setStatus('<span class="spin"></span>Sending to the office printer…');
+  // The server keeps trying while a sleeping printer wakes; say so if it drags on.
+  const slow = setTimeout(() => setStatus('<span class="spin"></span>Waking the printer. ' +
+    "This can take a minute, keep this page open…"), 12000);
   try {
     const fd = new FormData();
     fd.append("file", new File([resultBlob], resultName,
@@ -148,6 +151,7 @@ $("printBtn").addEventListener("click", async () => {
   } catch (e) {
     setStatus("Network error: " + e.message, "warn");
   } finally {
+    clearTimeout(slow);
     $("printBtn").disabled = false;
   }
 });
